@@ -46,6 +46,7 @@
 #include <dev/sound/pci/hda/hda_reg.h>
 
 #include "mixer_if.h"
+#include "nmx_pcm.h"
 
 #define hdaa_lock(devinfo)	mtx_lock((devinfo)->lock)
 #define hdaa_unlock(devinfo)	mtx_unlock((devinfo)->lock)
@@ -611,14 +612,15 @@ hdaa_jack_poll_callback(void *arg)
 		hdaa_unlock(devinfo);
 		return;
 	}
-	for (i = 0; i < devinfo->ascnt; i++) {
-		if (devinfo->as[i].hpredir < 0)
-			continue;
-		w = hdaa_widget_get(devinfo, devinfo->as[i].pins[15]);
+	for (i = devinfo->startnode; i < devinfo->endnode; i++) {
+		w = hdaa_widget_get(devinfo, i);
 		if (w == NULL || w->enable == 0 || w->type !=
-		    HDA_PARAM_AUDIO_WIDGET_CAP_TYPE_PIN_COMPLEX)
+		    HDA_PARAM_AUDIO_WIDGET_CAP_TYPE_PIN_COMPLEX || w->bindas < 0)
 			continue;
-		hdaa_presence_handler(w);
+		struct hdaa_audio_as *as = &devinfo->as[w->bindas];
+		if ((as->hpredir >= 0 && as->pins[15] == w->nid) ||
+		    (w->unsol < 0 && nmx_hda_is_detectable_jack(w)))
+			hdaa_presence_handler(w);
 	}
 	callout_reset(&devinfo->poll_jack, devinfo->poll_ival,
 	    hdaa_jack_poll_callback, devinfo);
@@ -788,6 +790,8 @@ hdaa_sense_init(struct hdaa_devinfo *devinfo)
 			    HDA_CMD_SET_UNSOLICITED_RESPONSE(0, w->nid,
 			    HDA_CMD_SET_UNSOLICITED_RESPONSE_ENABLE | w->unsol));
 		}
+		if (w->unsol < 0 && nmx_hda_is_detectable_jack(w))
+			poll = 1;
 		as = &devinfo->as[w->bindas];
 		if (as->hpredir >= 0 && as->pins[15] == w->nid) {
 			if (HDA_PARAM_PIN_CAP_PRESENCE_DETECT_CAP(w->wclass.pin.cap) == 0 ||

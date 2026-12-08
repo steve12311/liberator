@@ -4,6 +4,7 @@
  */
 #ifndef NMX_PCM_H
 #define NMX_PCM_H
+#include <stdbool.h>
 #include <stdint.h>
 
 #ifdef __cplusplus
@@ -12,6 +13,7 @@ extern "C" {
 
 struct snddev_info;
 struct pcm_channel;
+struct hdaa_widget;
 
 #define NMX_DIR_PLAY 1
 #define NMX_DIR_REC  3
@@ -29,6 +31,13 @@ enum nmx_pcm_port {
 	NMX_PORT_DISPLAYPORT,
 	NMX_PORT_DISPLAY,
 	NMX_PORT_DIGITAL,
+};
+
+enum nmx_jack_state {
+	NMX_JACK_UNAVAILABLE,
+	NMX_JACK_DISCONNECTED,
+	NMX_JACK_UNKNOWN,
+	NMX_JACK_CONNECTED,
 };
 
 /* one play or record channel of a PCM device */
@@ -49,6 +58,8 @@ void nmx_chan_set_engine(struct pcm_channel *c, void *engine);
 int nmx_pcm_nchan(struct snddev_info *sc);
 struct pcm_channel *nmx_pcm_chan(struct snddev_info *sc, int i);
 enum nmx_pcm_port nmx_pcm_port_type(struct snddev_info *sc, int direction);
+bool nmx_hda_is_detectable_jack(const struct hdaa_widget *pin);
+enum nmx_jack_state nmx_pcm_jack_state(struct snddev_info *sc, int direction, bool read_sense);
 const char *nmx_pcm_name(struct snddev_info *sc);	/* "Realtek ALC897 (Analog)" etc. */
 /* where the PCM device sits, stable across boots: the controller's PCI address, then the device's position under its
  * codec. Unit numbers are not stable (two controllers attach in parallel), and names repeat (four identical HDMI pins) */

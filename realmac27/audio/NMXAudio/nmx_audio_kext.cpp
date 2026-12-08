@@ -82,6 +82,8 @@ class NMXAudioEngine : public IOAudioEngine {
     UInt32 sampleBits_;
     IOAudioStream *stream_;
     bool started_;
+    IOAudioToggleControl *jack_ = nullptr;
+    void initJackControl();
     static IOReturn volumeChanged(OSObject *target, IOAudioControl *, SInt32, SInt32 v);
     static IOReturn muteChanged(OSObject *target, IOAudioControl *, SInt32, SInt32 v);
     SInt32 volume_ = 75;
@@ -89,6 +91,8 @@ class NMXAudioEngine : public IOAudioEngine {
 public:
     bool initFor(struct snddev_info *sc, struct pcm_channel *ch);
     bool initHardware(IOService *provider) override;
+    bool isOutput() const { return output_; }
+    void updateJackControl(nmx_jack_state state, bool defaultsChanged);
     void free() override;
     UInt32 getCurrentSampleFrame() override;
     IOReturn performAudioEngineStart() override;
@@ -214,10 +218,50 @@ bool NMXAudioEngine::initHardware(IOService *provider)
         addDefaultAudioControl(mute);
         mute->release();
     }
+    if (port.source == kIOAudioSelectorControlSelectionValueHeadphones ||
+        port.source == kIOAudioSelectorControlSelectionValueExternalMicrophone)
+        initJackControl();
+
     nmx_chan_set_engine(ch_, this);
     IOLog("NMXAudio: %s %s: %u Hz, %u-bit, ring %u frames\n", nmx_pcm_name(sc_), output_ ? "output" : "input",
           (unsigned)rate, (unsigned)sampleBits_, (unsigned)frames_);
     return true;
+}
+
+void NMXAudioEngine::initJackControl()
+{
+    const auto state = nmx_pcm_jack_state(sc_, nmx_chan_dir(ch_), true);
+    if (state == NMX_JACK_UNAVAILABLE)
+        return;
+
+    auto *jack = IOAudioToggleControl::create(state == NMX_JACK_CONNECTED, kIOAudioControlChannelIDAll,
+        kIOAudioControlChannelNameAll, 0, kIOAudioControlTypeJack,
+        output_ ? kIOAudioControlUsageOutput : kIOAudioControlUsageInput);
+    if (jack == nullptr)
+        return;
+
+    jack->setReadOnlyFlag();
+    if (addDefaultAudioControl(jack) == kIOReturnSuccess)
+        jack_ = jack;
+    jack->release();
+}
+
+void NMXAudioEngine::updateJackControl(nmx_jack_state state, bool defaultsChanged)
+{
+    if (defaultsChanged)
+        beginConfigurationChange();
+    if (jack_ != nullptr && (state == NMX_JACK_CONNECTED || state == NMX_JACK_DISCONNECTED)) {
+        bool connected = (state == NMX_JACK_CONNECTED);
+        if (jack_->getIntValue() != connected) {
+            auto *value = OSNumber::withNumber(connected, 32);
+            if (value != nullptr) {
+                jack_->hardwareValueChanged(value);
+                value->release();
+            }
+        }
+    }
+    if (defaultsChanged)
+        completeConfigurationChange();
 }
 
 void NMXAudioEngine::free()
@@ -349,12 +393,31 @@ IOReturn NMXAudioEngine::convertInputSamples(const void *sampleBuf, void *destBu
 class NMXAudioDevice : public IOAudioDevice {
     OSDeclareDefaultStructors(NMXAudioDevice)
     struct snddev_info *sc_;
+    UInt32 defaultFlags_ = kIOAudioDeviceCanBeDefaultNothing;
+    static void updateJackControls(OSObject *target, IOAudioDevice *audioDevice);
 public:
     struct snddev_info *softc() const { return sc_; }
     bool initFor(struct snddev_info *sc) { sc_ = sc; return IOAudioDevice::init(nullptr); }
     bool initHardware(IOService *provider) override;
 };
 OSDefineMetaClassAndStructors(NMXAudioDevice, IOAudioDevice)
+
+static constexpr UInt32 inputDefaults = kIOAudioDeviceCanBeDefaultInput;
+static constexpr UInt32 outputDefaults = kIOAudioDeviceCanBeDefaultOutput | kIOAudioDeviceCanBeSystemOutput;
+
+static UInt32 defaultFlagsForJack(UInt32 eligibleFlags, nmx_jack_state state, UInt32 previousFlags)
+{
+    switch (state) {
+    case NMX_JACK_UNAVAILABLE:
+    case NMX_JACK_CONNECTED:
+        return eligibleFlags;
+    case NMX_JACK_UNKNOWN:
+        return previousFlags & eligibleFlags;
+    case NMX_JACK_DISCONNECTED:
+        return kIOAudioDeviceCanBeDefaultNothing;
+    }
+    return kIOAudioDeviceCanBeDefaultNothing;
+}
 
 bool NMXAudioDevice::initHardware(IOService *provider)
 {
@@ -383,6 +446,12 @@ bool NMXAudioDevice::initHardware(IOService *provider)
         setDeviceTransportType(kIOAudioDeviceTransportTypeBuiltIn);
         break;
     }
+    const auto inputJack = nmx_pcm_jack_state(sc_, NMX_DIR_REC, true);
+    const auto outputJack = nmx_pcm_jack_state(sc_, NMX_DIR_PLAY, true);
+    defaultFlags_ = defaultFlagsForJack(inputDefaults, inputJack, defaultFlags_) |
+                    defaultFlagsForJack(outputDefaults, outputJack, defaultFlags_);
+    setDeviceCanBeDefault(defaultFlags_);
+
     int engines = 0;
     for (int i = 0; i < nmx_pcm_nchan(sc_); i++) {
         NMXAudioEngine *e = new NMXAudioEngine;
@@ -391,7 +460,36 @@ bool NMXAudioDevice::initHardware(IOService *provider)
         if (e)
             e->release();
     }
+    if (engines > 0 && (inputJack != NMX_JACK_UNAVAILABLE || outputJack != NMX_JACK_UNAVAILABLE)) {
+        AbsoluteTime interval;
+        clock_interval_to_absolutetime_interval(250, kMillisecondScale, &interval);
+        if (addTimerEvent(this, updateJackControls, interval) != kIOReturnSuccess)
+            IOLog("NMXAudio: %s: could not start jack status updates\n", name);
+    }
     return engines > 0;
+}
+
+void NMXAudioDevice::updateJackControls(OSObject *target, IOAudioDevice *)
+{
+    auto *device = static_cast<NMXAudioDevice *>(target);
+    const auto inputJack = nmx_pcm_jack_state(device->sc_, NMX_DIR_REC, false);
+    const auto outputJack = nmx_pcm_jack_state(device->sc_, NMX_DIR_PLAY, false);
+    const UInt32 previousFlags = device->defaultFlags_;
+    const UInt32 flags = defaultFlagsForJack(inputDefaults, inputJack, previousFlags) |
+                         defaultFlagsForJack(outputDefaults, outputJack, previousFlags);
+    const UInt32 changed = previousFlags ^ flags;
+    if (changed != 0) {
+        device->setDeviceCanBeDefault(flags);
+        device->defaultFlags_ = flags;
+    }
+    for (unsigned i = 0; i < device->audioEngines->getCount(); i++) {
+        auto *engine = OSDynamicCast(NMXAudioEngine, device->audioEngines->getObject(i));
+        if (engine != nullptr) {
+            const bool output = engine->isOutput();
+            engine->updateJackControl(output ? outputJack : inputJack,
+                                      (changed & (output ? outputDefaults : inputDefaults)) != 0);
+        }
+    }
 }
 
 /* ---- the PCI driver */

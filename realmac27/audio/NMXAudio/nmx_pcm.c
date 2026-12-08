@@ -347,6 +347,63 @@ enum nmx_pcm_port nmx_pcm_port_type(struct snddev_info *sc, int direction)
 	return port;
 }
 
+bool nmx_hda_is_detectable_jack(const struct hdaa_widget *pin)
+{
+	uint32_t config = pin->wclass.pin.config;
+	if ((config & HDA_CONFIG_DEFAULTCONF_CONNECTIVITY_MASK) !=
+	    HDA_CONFIG_DEFAULTCONF_CONNECTIVITY_JACK ||
+	    !HDA_PARAM_PIN_CAP_PRESENCE_DETECT_CAP(pin->wclass.pin.cap) ||
+	    (HDA_CONFIG_DEFAULTCONF_MISC(config) & 1) != 0)
+		return false;
+
+	enum nmx_pcm_port port = nmx_pin_port(pin);
+	return port == NMX_PORT_HEADPHONES || port == NMX_PORT_EXTERNAL_MIC;
+}
+
+enum nmx_jack_state nmx_pcm_jack_state(struct snddev_info *sc, int direction, bool read_sense)
+{
+	struct hdaa_pcm_devinfo *pcm = sc->devinfo;
+	int index = direction == PCMDIR_PLAY ? pcm->playas : pcm->recas;
+	if (index < 0)
+		return NMX_JACK_UNAVAILABLE;
+
+	struct hdaa_devinfo *devinfo = pcm->devinfo;
+	struct hdaa_audio_as *as = &devinfo->as[index];
+	enum nmx_jack_state state = NMX_JACK_UNAVAILABLE;
+	mtx_lock(devinfo->lock);
+	for (unsigned i = 0; i < nitems(as->pins); i++) {
+		if (as->pins[i] <= 0)
+			continue;
+		const struct hdaa_widget *pin = hdaa_widget_get(devinfo, as->pins[i]);
+		if (pin == NULL || !pin->enable)
+			continue;
+		if (!nmx_hda_is_detectable_jack(pin)) {
+			state = NMX_JACK_UNAVAILABLE;
+			break;
+		}
+
+		int connected = pin->wclass.pin.connected;
+		if (read_sense) {
+			uint32_t sense = hda_command(devinfo->dev, HDA_CMD_GET_PIN_SENSE(0, pin->nid));
+			if (sense != HDA_INVALID) {
+				connected = (sense & HDA_CMD_GET_PIN_SENSE_PRESENCE_DETECT) != 0;
+				if (devinfo->quirks & HDAA_QUIRK_SENSEINV)
+					connected = !connected;
+			}
+		}
+
+		enum nmx_jack_state pin_state = NMX_JACK_UNKNOWN;
+		if (connected == 1)
+			pin_state = NMX_JACK_CONNECTED;
+		else if (connected == 0)
+			pin_state = NMX_JACK_DISCONNECTED;
+		if (pin_state > state)
+			state = pin_state;
+	}
+	mtx_unlock(devinfo->lock);
+	return state;
+}
+
 const uint32_t *nmx_chan_formats(struct pcm_channel *c, uint32_t *minspeed, uint32_t *maxspeed)
 {
 	struct pcmchan_caps *caps = CHANNEL_GETCAPS(c->obj, c->data);
